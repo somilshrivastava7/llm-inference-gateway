@@ -1,6 +1,6 @@
 
 const CAPACITY = 5;
-const REFILL_RATE = 1 / 10; // tokens per second
+const REFILL_RATE = 1/10;
 
 const buckets = new Map();
 

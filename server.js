@@ -1,56 +1,71 @@
 
 import express from "express";
+import client from "prom-client";
 import { rateLimiter } from "./rateLimiter.js";
-import { metricsFunc } from "./metrics.js";  
-import { metrics } from "./metrics.js";  // object
-import { requestDurationArray } from "./metrics.js"; //array
-import { generationTimes } from "./metrics.js";   // array
-import { calculatePercentile } from "./metrics.js";  //function
-import { addToRollingWindow } from "./metrics.js";
+import {
+    metricsFunc,
+    metrics,
+    addToRollingWindow,
+    ttftHistogram,
+    generatedTokensCounter,
+    generationDurationCounter,
+    generationTimes
+} from "./metrics.js";
+
+const OLLAMA_URL = process.env.OLLAMA_URL || "http://localhost:11434";
 
 const app = express();
 const PORT = 3000;
 
 app.use(express.json());
+
 // ? Metrics ---
 app.use(metricsFunc);
+
 // ? RATE LIMITER ---
 app.use("/chat", rateLimiter); //?----------
 
 
+//* DISPLAYING THE METRICS
+// app.get("/metrics", async (req, res) => {
 
-//* DISPLAYING THE METRICS 
-app.get("/metrics", (req, res) => {
+//     const GETmetricData = {
+//         totalRequest: metrics.totalRequest,
+//         totalSuccessfulRequests: metrics.totalSuccessfulRequests,
+//         totalFailedRequests: metrics.totalFailedRequests,
+//         totalRequestDuration: metrics.totalRequestDuration,
 
-    const GETmetricData = {
-        totalRequest: metrics.totalRequest,
-        totalSuccessfulRequests: metrics.totalSuccessfulRequests,
-        totalFailedRequests: metrics.totalFailedRequests,
-        totalRequestDuration: metrics.totalRequestDuration,
+//         averageTTFT: metrics.ttftCount > 0
+//             ? metrics.totalTTFT / metrics.ttftCount
+//             : 0,
 
-        averageTTFT: metrics.ttftCount > 0
-            ? metrics.totalTTFT / metrics.ttftCount
-            : 0,
+//         averageTPS: metrics.totalGenerationDuration > 0
+//             ? (metrics.totalGeneratedTokens * 1e9) /
+//             metrics.totalGenerationDuration
+//             : 0,
 
-        averageTPS: metrics.totalGenerationDuration > 0
-            ? (metrics.totalGeneratedTokens * 1e9) /
-            metrics.totalGenerationDuration
-            : 0,
+//         p50: calculatePercentile(requestDurationArray, 50),
+//         p95: calculatePercentile(requestDurationArray, 95),
+//         p99: calculatePercentile(requestDurationArray, 99)
+//     };
 
-        p50: calculatePercentile(requestDurationArray, 50),
-        p95: calculatePercentile(requestDurationArray, 95),
-        p99: calculatePercentile(requestDurationArray, 99)
-    };
+//     res.json(GETmetricData);
 
-    res.json(GETmetricData);
+// });
 
+
+app.get("/metrics", async (req, res) => {
+    try {
+        const metricsData = await client.register.metrics();
+
+        res.set("Content-Type", client.register.contentType);
+        res.send(metricsData);
+
+    } catch (error) {
+        console.error("Prometheus metrics error:", error);
+        res.status(500).send("Unable to generate metrics");
+    }
 });
-
-
-
-
-
-
 
 
 app.post("/chat", async (req, res) => {
@@ -65,12 +80,29 @@ app.post("/chat", async (req, res) => {
 
     const requestStartTime = performance.now();
     let firstTokenReceived = false;
-    let requestTTFT = null;
+
+    // ? Think of controller as a remote control for cancelling an asynchronous operation.
+
+    const controller = new AbortController();
+    let clientDisconnected = false;
+
+    res.on("close", () => { //event listener on close
+        // "close" also fires after a normal response.
+        // Only treat it as a disconnect if the response did not finish.
+        if (!res.writableEnded) {
+            clientDisconnected = true;
+
+            console.log("Client disconnected. Cancelling inference...");
+
+            controller.abort();
+        }
+    });
+
 
     try {
         // 2. Send a streaming request to Ollama
         const response = await fetch(
-            "http://localhost:11434/api/generate",
+            `${OLLAMA_URL}/api/generate`,
             {
                 method: "POST",
                 headers: {
@@ -79,10 +111,14 @@ app.post("/chat", async (req, res) => {
                 body: JSON.stringify({
                     model: "llama3.2:latest",
                     prompt: prompt,
-                    stream: true
-                })
-            }
-        );
+                    stream: true,
+                    // options: {
+                    //     num_predict: 100
+                    // }
+                }),
+                signal: controller.signal,
+
+            })
 
         if (!response.ok) {
             return res.status(502).json({
@@ -102,7 +138,6 @@ app.post("/chat", async (req, res) => {
         res.setHeader("Content-Type", "text/plain; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("X-Accel-Buffering", "no");
-
 
 
         //*  ----- STREAMING THE CHUNKS  -----
@@ -135,27 +170,44 @@ app.post("/chat", async (req, res) => {
                         continue;
                     }
 
-                    if (firstTokenReceived == false) {
-                        const requestTTFT =
-                            performance.now() - requestStartTime;
-                        metrics.totalTTFT = metrics.totalTTFT + (performance.now() - requestStartTime)
-                        console.log(`TTFT: ${requestTTFT} ms`); firstTokenReceived = true;
-                        metrics.ttftCount++;
-                    }
-
                     const data = JSON.parse(line);
 
                     // Forward generated text immediately
                     if (data.response) {
+
+                        // Calculate TTFT only when the first actual generated text arrives
+                        if (!firstTokenReceived) {
+                            const requestTTFT = performance.now() - requestStartTime;
+
+                            metrics.totalTTFT += requestTTFT;
+
+                            ttftHistogram.observe(requestTTFT / 1000);
+
+                            console.log(`TTFT: ${requestTTFT} ms`);
+
+                            firstTokenReceived = true;
+                            metrics.ttftCount++;
+                        }
+
+                        // Avoid writing to a disconnected client
+                        if (clientDisconnected || res.destroyed) {
+                            return;
+                        }
+
                         res.write(data.response);
                     }
 
-                    // Ollama signals completion with done: true
+                    // Ollama signals completion with done: true - by this ollama signals us that token generation is finished
                     if (data.done) {
                         metrics.totalGeneratedTokens += data.eval_count ?? 0;
                         metrics.totalGenerationDuration += data.eval_duration ?? 0;
 
+                        // Prometheus metrics
+                        generatedTokensCounter.inc(data.eval_count ?? 0);
+
                         if (data.eval_duration != null) {
+                            generationDurationCounter.inc(data.eval_duration / 1e9);
+
                             addToRollingWindow(generationTimes, data.eval_duration);
                         }
 
@@ -172,21 +224,69 @@ app.post("/chat", async (req, res) => {
             if (buffer.trim()) {
                 const data = JSON.parse(buffer);
 
+                // Forward generated text immediately
                 if (data.response) {
+
+                    // Calculate TTFT only when the first actual generated text arrives
+                    if (!firstTokenReceived) {
+                        const requestTTFT = performance.now() - requestStartTime;
+
+                        metrics.totalTTFT += requestTTFT;
+
+                        ttftHistogram.observe(requestTTFT / 1000);
+
+                        console.log(`TTFT: ${requestTTFT} ms`);
+
+                        firstTokenReceived = true;
+                        metrics.ttftCount++;
+                    }
+
+                    if (clientDisconnected || res.destroyed) {
+                        return;
+                    }
+
                     res.write(data.response);
+                }
+
+                // Ollama signals completion with done: true - by this ollama signals us that token generation is finished
+                if (data.done) {
+                    metrics.totalGeneratedTokens += data.eval_count ?? 0;
+                    metrics.totalGenerationDuration += data.eval_duration ?? 0;
+
+                    // Prometheus metrics
+                    generatedTokensCounter.inc(data.eval_count ?? 0);
+
+                    if (data.eval_duration != null) {
+                        generationDurationCounter.inc(data.eval_duration / 1e9);
+
+                        addToRollingWindow(generationTimes, data.eval_duration);
+                    }
                 }
             }
 
-            res.end();
+            if (!clientDisconnected && !res.destroyed && !res.writableEnded) {
+                res.end();
+            }
 
         } finally {
             reader.releaseLock();
         }
 
     } catch (error) {
+
+        // Client intentionally disconnected
+        if (clientDisconnected) {
+            console.log("Inference cancelled due to client disconnect");
+            return;
+        }
+
         console.error("Inference request failed:", error.message);
 
         // If streaming has started, we cannot replace it with a JSON error
+        if (res.destroyed) {
+            return;
+        }
+
         if (res.headersSent) {
             res.destroy(error);
         } else {
@@ -197,6 +297,7 @@ app.post("/chat", async (req, res) => {
     }
 });
 
-app.listen(PORT, () => {
+
+app.listen(PORT, "0.0.0.0", () => {
     console.log(`Gateway running at http://localhost:${PORT}`);
 });
